@@ -1,0 +1,85 @@
+name: sevgilim_app
+description: Sevgilim dating app.
+publish_to: "none"
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.4.0 <4.0.0"
+  flutter: ">=3.22.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+
+  # State management
+  provider: ^6.1.2
+
+  # Firebase / push notifications
+  firebase_core: ^3.6.0
+  firebase_messaging: ^15.1.3
+
+  # Auth
+  google_sign_in: ^7.1.0
+
+  # Networking / realtime
+  dio: ^5.7.0
+  web_socket_channel: ^3.0.1
+  connectivity_plus: ^6.1.0
+
+  # Storage
+  flutter_secure_storage: ^9.2.2
+  shared_preferences: ^2.3.2
+  path_provider: ^2.1.4
+
+  # Media
+  image_picker: ^1.1.2
+  flutter_image_compress: ^2.3.0
+  video_compress: ^3.1.3
+  video_player: ^2.9.2
+  cached_network_image: ^3.4.1
+  flutter_cache_manager: ^3.4.1
+  image_size_getter: ^2.3.0
+  audioplayers: ^6.1.0
+  flutter_sound: ^9.13.19
+
+  # Device / platform info
+  device_info_plus: ^11.1.0
+  package_info_plus: ^8.1.0
+  android_id: ^0.4.0
+  android_play_install_referrer: ^0.4.0
+  geolocator: ^13.0.1
+  permission_handler: ^11.3.1
+
+  # UI
+  google_fonts: ^6.2.1
+  flutter_svg: ^2.0.13
+  lottie: ^3.1.3
+  another_flushbar: ^1.12.30
+
+  # Utilities
+  intl: ^0.19.0
+  collection: ^1.18.0
+  url_launcher: ^6.3.1
+  webview_flutter: ^4.10.0
+
+  # Monetization / analytics
+  purchases_flutter: ^8.5.0
+  facebook_app_events: ^0.19.4
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true
+
+  assets:
+    - lib/assets/images/
+    - lib/assets/images/logo/
+    - lib/assets/images/bottom/
+    - lib/assets/images/gift/
+    - lib/assets/lottie/
+    - lib/assets/videos/

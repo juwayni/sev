@@ -1,0 +1,58 @@
+name = "sevgilim-api"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+compatibility_flags = ["nodejs_compat"]
+
+# ---------------------------------------------------------------------------
+# D1 (database) — free tier: 5GB storage, 5M rows read + 100k rows written /day
+# Create with: wrangler d1 create sevgilim-db
+# Then paste the returned database_id below.
+# ---------------------------------------------------------------------------
+[[d1_databases]]
+binding = "DB"
+database_name = "sevgilim-db"
+database_id = "YOUR_D1_DATABASE_ID"
+
+# ---------------------------------------------------------------------------
+# R2 (object storage for avatars / chat media / story media) — free tier:
+# 10GB storage, 1M Class A ops/month, 10M Class B ops/month, and — crucially —
+# ZERO egress fees, which is what makes serving images/video from R2 free
+# even at scale. Create with: wrangler r2 bucket create sevgilim-media
+# ---------------------------------------------------------------------------
+[[r2_buckets]]
+binding = "MEDIA_BUCKET"
+bucket_name = "sevgilim-media"
+
+# ---------------------------------------------------------------------------
+# Durable Objects (realtime chat + presence) — SQLite-backed DOs are on the
+# free plan (Cloudflare added this in 2025). One global "ChatHub" instance
+# holds every connected user's WebSocket via the Hibernation API, so idle
+# connections cost ~nothing.
+# ---------------------------------------------------------------------------
+[[durable_objects.bindings]]
+name = "CHAT_HUB"
+class_name = "ChatHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ChatHub"]
+
+# ---------------------------------------------------------------------------
+# Secrets (do NOT put real values here — set via `wrangler secret put NAME`):
+#   JWT_SECRET             random 32+ byte string, used to sign session JWTs
+#   GOOGLE_WEB_CLIENT_ID   your Google OAuth "Web" client ID (audience check)
+#   FCM_PROJECT_ID         Firebase project id (push notifications, optional)
+#   FCM_CLIENT_EMAIL       Firebase service account client_email (optional)
+#   FCM_PRIVATE_KEY        Firebase service account private_key (optional)
+# ---------------------------------------------------------------------------
+
+# Public base URL that serves uploaded media (avatars, chat photos/videos,
+# stories). Defaults to this same Worker's /media route, which reads from
+# R2 and caches at Cloudflare's edge — works immediately, no extra setup.
+#
+# For a true CDN domain instead: R2 bucket > Settings > Custom Domains,
+# attach e.g. media.yourdomain.com directly to the bucket (Cloudflare then
+# serves + caches it with zero Worker invocations), and point this at that
+# domain instead (no /media suffix in that case).
+[vars]
+PUBLIC_MEDIA_BASE_URL = "https://sevgilim-api.YOUR_SUBDOMAIN.workers.dev/media"
