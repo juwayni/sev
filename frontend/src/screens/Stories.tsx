@@ -1,8 +1,8 @@
-import { createSignal, createResource, Show, For, onCleanup } from 'solid-js';
+import { createSignal, createResource, Show, For, onCleanup, createEffect } from 'solid-js';
 import { api } from '../api/client';
-import { appStore, currentUser, setCurrentUser } from '../stores/appStore';
+import { currentUser, setCurrentUser } from '../stores/appStore';
 import { haptic } from '../telegram/sdk';
-import { Plus, Camera, X, Play, Clock } from 'lucide-solid';
+import { Plus, Camera, X, Play, Clock, ChevronLeft, ChevronRight } from 'lucide-solid';
 
 interface Story {
   id: number;
@@ -45,6 +45,18 @@ export default function Stories() {
       storyTimer = null;
     }
   };
+
+  // Keep track of viewed state
+  createEffect(() => {
+    const group = activeStoryGroup();
+    if (group) {
+      const story = group.stories[activeStoryIndex()];
+      if (story) {
+        // Record watch event on backend
+        api.post(`/story/watch/${story.id}`).catch(err => console.error(err));
+      }
+    }
+  });
 
   const handleStoryGroupClick = (group: UserStoryGroup) => {
     haptic.impact('light');
