@@ -1,17 +1,29 @@
-import { createSignal, Show } from 'solid-js';
+import { createSignal, createResource, For, Show } from 'solid-js';
 import { api } from '../api/client';
 import { currentUser, setCurrentUser } from '../stores/appStore';
 import { haptic } from '../telegram/sdk';
 import { Crown, Sparkles, Check, Star } from 'lucide-solid';
 
+interface PremiumProduct {
+  plan: string;
+  stars: number;
+  label: string;
+}
+
 export default function Premium() {
-  const [selectedPlan, setSelectedPlan] = createSignal<'1m' | '3m' | '6m'>('1m');
+  const [selectedPlan, setSelectedPlan] = createSignal<string>('1m');
   const [loading, setLoading] = createSignal(false);
 
+  // Fetch real backend products
+  const [products] = createResource<{ premium: PremiumProduct[] }>(async () => {
+    const res = await api.get<{ premium: PremiumProduct[] }>('/payments/products');
+    return res.success && res.results ? res.results : { premium: [] };
+  });
+
   const getPlanPriceStars = () => {
-    if (selectedPlan() === '1m') return 250;
-    if (selectedPlan() === '3m') return 600;
-    return 1000;
+    const list = products()?.premium || [];
+    const prod = list.find(p => p.plan === selectedPlan());
+    return prod ? prod.stars : 250;
   };
 
   const handleUpgrade = async () => {
@@ -22,33 +34,25 @@ export default function Premium() {
     setLoading(true);
 
     try {
-      // Create a Telegram Stars invoice
       const res = await api.post<{ invoice_link?: string; success: boolean }>('/payments/stars/invoice', {
         type: 'premium',
         plan: selectedPlan(),
-        stars: getPlanPriceStars()
       });
 
       if (res.success && res.invoice_link) {
         haptic.notification('success');
-        // Open the native Telegram invoice dialog inside the mini-app
         if (window.Telegram?.WebApp) {
           window.Telegram.WebApp.openInvoice(res.invoice_link, (status: string) => {
             if (status === 'paid') {
               haptic.notification('success');
               alert("Payment successful! You are now a Premium member.");
-              // Optimistically set premium
               setCurrentUser({ ...user, isPremium: true });
-            } else if (status === 'cancelled') {
-              haptic.impact('light');
-              console.log('Payment cancelled');
             } else {
               haptic.notification('error');
-              alert('Payment failed');
+              alert('Payment failed or cancelled.');
             }
           });
         } else {
-          // Fallback if not inside Telegram
           window.open(res.invoice_link, '_blank');
         }
       } else {
@@ -92,58 +96,45 @@ export default function Premium() {
       <div class="mt-8 space-y-3">
         <h4 class="text-xs font-bold uppercase tracking-wider text-zinc-400 mb-1 pl-1">Choose a Plan</h4>
 
-        <div class="grid grid-cols-3 gap-3">
-          <button
-            onClick={() => { haptic.impact('light'); setSelectedPlan('1m'); }}
-            class="p-4 rounded-2xl border text-center relative transition flex flex-col items-center justify-between h-28"
-            classList={{
-              'border-amber-500 bg-amber-500/5 text-amber-600': selectedPlan() === '1m',
-              'border-zinc-100 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-500': selectedPlan() !== '1m',
-            }}
-          >
-            <span class="text-xs font-bold block">1 Month</span>
-            <span class="text-lg font-black block mt-2 flex items-center gap-0.5">
-              <Star class="w-4 h-4 text-amber-500 fill-current" /> 250
-            </span>
-            <span class="text-[9px] font-semibold text-zinc-400">Stars</span>
-          </button>
-
-          <button
-            onClick={() => { haptic.impact('light'); setSelectedPlan('3m'); }}
-            class="p-4 rounded-2xl border text-center relative transition flex flex-col items-center justify-between h-28"
-            classList={{
-              'border-amber-500 bg-amber-500/5 text-amber-600': selectedPlan() === '3m',
-              'border-zinc-100 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-500': selectedPlan() !== '3m',
-            }}
-          >
-            <span class="absolute -top-2.5 bg-amber-500 text-white text-[9px] font-black px-2 py-0.5 rounded-full uppercase">Best Deal</span>
-            <span class="text-xs font-bold block">3 Months</span>
-            <span class="text-lg font-black block mt-2 flex items-center gap-0.5">
-              <Star class="w-4 h-4 text-amber-500 fill-current" /> 600
-            </span>
-            <span class="text-[9px] font-semibold text-zinc-400">Stars</span>
-          </button>
-
-          <button
-            onClick={() => { haptic.impact('light'); setSelectedPlan('6m'); }}
-            class="p-4 rounded-2xl border text-center relative transition flex flex-col items-center justify-between h-28"
-            classList={{
-              'border-amber-500 bg-amber-500/5 text-amber-600': selectedPlan() === '6m',
-              'border-zinc-100 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-500': selectedPlan() !== '6m',
-            }}
-          >
-            <span class="text-xs font-bold block">6 Months</span>
-            <span class="text-lg font-black block mt-2 flex items-center gap-0.5">
-              <Star class="w-4 h-4 text-amber-500 fill-current" /> 1000
-            </span>
-            <span class="text-[9px] font-semibold text-zinc-400">Stars</span>
-          </button>
-        </div>
+        <Show
+          when={!products.loading}
+          fallback={
+            <div class="grid grid-cols-3 gap-3">
+              <div class="h-28 bg-white dark:bg-zinc-900 rounded-2xl animate-pulse" />
+              <div class="h-28 bg-white dark:bg-zinc-900 rounded-2xl animate-pulse" />
+              <div class="h-28 bg-white dark:bg-zinc-900 rounded-2xl animate-pulse" />
+            </div>
+          }
+        >
+          <div class="grid grid-cols-3 gap-3">
+            <For each={products()?.premium || []}>
+              {prod => (
+                <button
+                  onClick={() => { haptic.impact('light'); setSelectedPlan(prod.plan); }}
+                  class="p-4 rounded-2xl border text-center relative transition flex flex-col items-center justify-between h-28"
+                  classList={{
+                    'border-amber-500 bg-amber-500/5 text-amber-600 dark:text-amber-400': selectedPlan() === prod.plan,
+                    'border-zinc-100 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-500': selectedPlan() !== prod.plan,
+                  }}
+                >
+                  <Show when={prod.plan === '3m'}>
+                    <span class="absolute -top-2.5 bg-amber-500 text-white text-[8px] font-black px-1.5 py-0.5 rounded-full uppercase">Best Deal</span>
+                  </Show>
+                  <span class="text-xs font-bold block">{prod.label.replace(' Premium', '')}</span>
+                  <span class="text-sm font-black block mt-2 flex items-center gap-0.5 justify-center">
+                    <Star class="w-3.5 h-3.5 text-amber-500 fill-current" /> {prod.stars}
+                  </span>
+                  <span class="text-[9px] font-semibold text-zinc-400">Stars</span>
+                </button>
+              )}
+            </For>
+          </div>
+        </Show>
       </div>
 
       <button
         onClick={handleUpgrade}
-        disabled={loading() || currentUser()?.isPremium}
+        disabled={loading() || products.loading || currentUser()?.isPremium}
         class="w-full bg-gradient-to-tr from-amber-500 to-amber-600 text-white font-black py-4 px-6 rounded-full mt-10 shadow-lg shadow-amber-500/25 flex items-center justify-center gap-2 active:scale-95 transition"
       >
         <Sparkles class="w-5 h-5 fill-current" />

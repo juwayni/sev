@@ -1,17 +1,29 @@
-import { createSignal, Show } from 'solid-js';
+import { createSignal, createResource, For, Show } from 'solid-js';
 import { api } from '../api/client';
 import { currentUser, setCurrentUser } from '../stores/appStore';
 import { haptic } from '../telegram/sdk';
 import { Coins, Check, Star, Sparkles } from 'lucide-solid';
 
+interface CreditProduct {
+  pack: string;
+  stars: number;
+  label: string;
+}
+
 export default function Credits() {
-  const [selectedPack, setSelectedPack] = createSignal<'100' | '300' | '1000'>('100');
+  const [selectedPack, setSelectedPack] = createSignal<string>('100');
   const [loading, setLoading] = createSignal(false);
 
+  // Fetch real backend products
+  const [products] = createResource<{ credits: CreditProduct[] }>(async () => {
+    const res = await api.get<{ credits: CreditProduct[] }>('/payments/products');
+    return res.success && res.results ? res.results : { credits: [] };
+  });
+
   const getPackStars = () => {
-    if (selectedPack() === '100') return 50;
-    if (selectedPack() === '300') return 120;
-    return 350;
+    const list = products()?.credits || [];
+    const prod = list.find(p => p.pack === selectedPack());
+    return prod ? prod.stars : 50;
   };
 
   const handleBuyCredits = async () => {
@@ -25,7 +37,6 @@ export default function Credits() {
       const res = await api.post<{ invoice_link?: string; success: boolean }>('/payments/stars/invoice', {
         type: 'credits',
         pack: selectedPack(),
-        stars: getPackStars()
       });
 
       if (res.success && res.invoice_link) {
@@ -39,7 +50,7 @@ export default function Credits() {
               setCurrentUser({ ...user, credit: user.credit + addedCredits });
             } else {
               haptic.notification('error');
-              alert('Payment failed');
+              alert('Payment failed or cancelled.');
             }
           });
         } else {
@@ -65,7 +76,7 @@ export default function Credits() {
         </div>
         <div>
           <h1 class="text-2xl font-black">Buy Credits</h1>
-          <p class="text-xs text-zinc-500 max-w-xs mx-auto mt-0.5">Use credits for uploading stories, and triggering profile highlights.</p>
+          <p class="text-xs text-zinc-500 max-w-xs mx-auto mt-0.5">Use credits for sending gifts, uploading stories, and triggering profile highlights.</p>
         </div>
       </div>
 
@@ -73,53 +84,37 @@ export default function Credits() {
       <div class="mt-10 space-y-3">
         <h4 class="text-xs font-bold uppercase tracking-wider text-zinc-400 mb-1 pl-1">Select Package</h4>
 
-        <div class="grid grid-cols-3 gap-3">
-          <button
-            onClick={() => { haptic.impact('light'); setSelectedPack('100'); }}
-            class="p-4 rounded-2xl border text-center relative transition flex flex-col items-center justify-between h-28"
-            classList={{
-              'border-amber-500 bg-amber-500/5 text-amber-600': selectedPack() === '100',
-              'border-zinc-100 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-500': selectedPack() !== '100',
-            }}
-          >
-            <span class="text-xs font-bold block">100 Cr</span>
-            <span class="text-lg font-black block mt-2 flex items-center gap-0.5">
-              <Star class="w-4 h-4 text-amber-500 fill-current" /> 50
-            </span>
-            <span class="text-[9px] font-semibold text-zinc-400">Stars</span>
-          </button>
-
-          <button
-            onClick={() => { haptic.impact('light'); setSelectedPack('300'); }}
-            class="p-4 rounded-2xl border text-center relative transition flex flex-col items-center justify-between h-28"
-            classList={{
-              'border-amber-500 bg-amber-500/5 text-amber-600': selectedPack() === '300',
-              'border-zinc-100 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-500': selectedPack() !== '300',
-            }}
-          >
-            <span class="absolute -top-2.5 bg-amber-500 text-white text-[9px] font-black px-2 py-0.5 rounded-full uppercase">Popular</span>
-            <span class="text-xs font-bold block">300 Cr</span>
-            <span class="text-lg font-black block mt-2 flex items-center gap-0.5">
-              <Star class="w-4 h-4 text-amber-500 fill-current" /> 120
-            </span>
-            <span class="text-[9px] font-semibold text-zinc-400">Stars</span>
-          </button>
-
-          <button
-            onClick={() => { haptic.impact('light'); setSelectedPack('1000'); }}
-            class="p-4 rounded-2xl border text-center relative transition flex flex-col items-center justify-between h-28"
-            classList={{
-              'border-amber-500 bg-amber-500/5 text-amber-600': selectedPack() === '1000',
-              'border-zinc-100 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-500': selectedPack() !== '1000',
-            }}
-          >
-            <span class="text-xs font-bold block">1000 Cr</span>
-            <span class="text-lg font-black block mt-2 flex items-center gap-0.5">
-              <Star class="w-4 h-4 text-amber-500 fill-current" /> 350
-            </span>
-            <span class="text-[9px] font-semibold text-zinc-400">Stars</span>
-          </button>
-        </div>
+        <Show
+          when={!products.loading}
+          fallback={
+            <div class="grid grid-cols-3 gap-3">
+              <div class="h-28 bg-white dark:bg-zinc-900 rounded-2xl animate-pulse" />
+              <div class="h-28 bg-white dark:bg-zinc-900 rounded-2xl animate-pulse" />
+              <div class="h-28 bg-white dark:bg-zinc-900 rounded-2xl animate-pulse" />
+            </div>
+          }
+        >
+          <div class="grid grid-cols-2 gap-3">
+            <For each={products()?.credits || []}>
+              {prod => (
+                <button
+                  onClick={() => { haptic.impact('light'); setSelectedPack(prod.pack); }}
+                  class="p-4 rounded-2xl border text-center relative transition flex flex-col items-center justify-between h-28"
+                  classList={{
+                    'border-amber-500 bg-amber-500/5 text-amber-600 dark:text-amber-400': selectedPack() === prod.pack,
+                    'border-zinc-100 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-500': selectedPack() !== prod.pack,
+                  }}
+                >
+                  <span class="text-xs font-bold block">{prod.label}</span>
+                  <span class="text-lg font-black block mt-2 flex items-center gap-0.5">
+                    <Star class="w-4 h-4 text-amber-500 fill-current" /> {prod.stars}
+                  </span>
+                  <span class="text-[9px] font-semibold text-zinc-400">Stars</span>
+                </button>
+              )}
+            </For>
+          </div>
+        </Show>
       </div>
 
       {/* Credit usage prices list */}
@@ -141,7 +136,7 @@ export default function Credits() {
 
       <button
         onClick={handleBuyCredits}
-        disabled={loading()}
+        disabled={loading() || products.loading}
         class="w-full bg-gradient-to-tr from-amber-500 to-amber-600 text-white font-black py-4 px-6 rounded-full mt-12 shadow-lg shadow-amber-500/25 flex items-center justify-center gap-2 active:scale-95 transition"
       >
         <Sparkles class="w-5 h-5 fill-current" />

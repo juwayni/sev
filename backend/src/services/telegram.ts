@@ -89,24 +89,71 @@ export async function validateTelegramInitData(initData: string, botToken: strin
 }
 
 /**
- * Sends a notification using Telegram Bot API.
+ * Sends a notification using Telegram Bot API, with optional inline reply markup.
  */
-export async function sendTelegramBotMessage(botToken: string, chatId: string, text: string): Promise<boolean> {
+export async function sendTelegramBotMessage(
+  botToken: string,
+  chatId: string,
+  text: string,
+  replyMarkup?: any
+): Promise<boolean> {
   if (!botToken || !chatId) return false;
   try {
     const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
+    const body: any = {
+      chat_id: chatId,
+      text: text,
+      parse_mode: 'HTML',
+    };
+    if (replyMarkup) {
+      body.reply_markup = replyMarkup;
+    }
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: text,
-        parse_mode: 'HTML',
-      }),
+      body: JSON.stringify(body),
     });
     return res.ok;
   } catch (e) {
     console.error('Failed to send Telegram message:', e);
     return false;
+  }
+}
+
+/**
+ * Fetches the raw file path of a fileId using getFile from Telegram.
+ */
+export async function getTelegramFilePath(botToken: string, fileId: string): Promise<string | null> {
+  if (!botToken || !fileId) return null;
+  try {
+    const url = `https://api.telegram.org/bot${botToken}/getFile?file_id=${fileId}`;
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const data = await res.json<{ ok: boolean; result?: { file_path?: string } }>();
+    return data.ok && data.result?.file_path ? data.result.file_path : null;
+  } catch (e) {
+    console.error('Error getting Telegram file path:', e);
+    return null;
+  }
+}
+
+/**
+ * Fetches the user's profile photos (fileIds) from Telegram.
+ */
+export async function getTelegramUserProfilePhotos(botToken: string, telegramId: string): Promise<string[]> {
+  if (!botToken || !telegramId) return [];
+  try {
+    const url = `https://api.telegram.org/bot${botToken}/getUserProfilePhotos?user_id=${telegramId}&limit=5`;
+    const res = await fetch(url);
+    if (!res.ok) return [];
+    const data = await res.json<{ ok: boolean; result?: { photos?: Array<Array<{ file_id: string }>> } }>();
+    if (data.ok && data.result?.photos) {
+      // Each photo has multiple sizes, take the largest one (last in the array) from each profile photo option
+      return data.result.photos.map((sizes) => sizes[sizes.length - 1].file_id);
+    }
+    return [];
+  } catch (e) {
+    console.error('Error getting Telegram profile photos:', e);
+    return [];
   }
 }

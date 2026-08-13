@@ -1,7 +1,8 @@
 import { Hono } from 'hono';
 import type { AppEnv } from '../types';
-import { COSTS } from '../types';
-import { userToJson, getUserById, type UserRow } from '../db';
+import { COSTS, GIFTS } from '../types';
+import { userToJson, getUserById, type UserRow, addCreditTransaction } from '../db';
+import { sendTelegramBotMessage } from '../services/telegram';
 
 const users = new Hono<AppEnv>();
 
@@ -12,7 +13,7 @@ users.get('/user/my', async (c) => {
   return c.json({ success: true, ...userToJson(user) });
 });
 
-/** POST /user/update — multipart profile edit (about, city, interests, images, etc). */
+/** POST /user/update — multipart profile edit. */
 users.post('/user/update', async (c) => {
   const userId = c.get('userId');
   const db = c.env.DB;
@@ -65,28 +66,155 @@ users.post('/user/update', async (c) => {
   return c.json({ success: true, message: 'Profile updated successfully', ...userToJson(updated!) });
 });
 
-/** POST /user/credit — spends credit for a paid feature. Body: { credit }. */
+/** POST /user/credit — spends credit for a paid feature using Credit Ledger. */
 users.post('/user/credit', async (c) => {
   const userId = c.get('userId');
-  const body = await c.req.json<{ credit: number }>();
+  const body = await c.req.json<{ credit: number; action_type?: string; reference_id?: string }>();
   const cost = Math.max(0, Math.floor(body.credit || 0));
+  const actionType = body.action_type || 'story_post';
+  const referenceId = body.reference_id || `spend_${userId}_${Date.now()}`;
 
-  const user = await getUserById(c.env.DB, userId);
-  if (!user) return c.json({ success: false, message: 'User not found' }, 404);
+  const ledgerResult = await addCreditTransaction(
+    c.env.DB,
+    userId,
+    -cost,
+    'premium',
+    actionType as any,
+    referenceId
+  );
 
-  if (user.credit < cost) {
-    return c.json({ success: false, message: 'Insufficient credits', credit: user.credit }, 402);
+  if (!ledgerResult.success) {
+    return c.json({ success: false, message: ledgerResult.message || 'Ledger entry failed' }, 402);
   }
 
-  const updated = await c.env.DB
-    .prepare('UPDATE users SET credit = credit - ? WHERE id = ? RETURNING credit')
-    .bind(cost, userId)
-    .first<{ credit: number }>();
-
-  return c.json({ success: true, credit: updated!.credit });
+  return c.json({ success: true, credit: ledgerResult.balanceAfter });
 });
 
-/** GET /app — app-wide config: credit costs. */
+/** GET /gifts/catalog — authoritative gift list. */
+users.get('/gifts/catalog', (c) => {
+  const list = Object.entries(GIFTS).map(([id, gift]) => ({
+    id,
+    name: gift.name,
+    price: gift.price,
+    enabled: true,
+  }));
+  return c.json({ success: true, results: list });
+});
+
+/** POST /gifts/send — sends a backend-authoritative gift to another user. */
+users.post('/gifts/send', async (c) => {
+  const fromId = c.get('userId');
+  const body = await c.req.json<{ to_id: number; gift_id: string }>();
+  const db = c.env.DB;
+
+  const toId = body.to_id;
+  const giftId = body.gift_id;
+
+  if (!toId || !giftId) {
+    return c.json({ success: false, message: 'Recipient and gift selection are required' }, 400);
+  }
+
+  if (fromId === toId) {
+    return c.json({ success: false, message: 'You cannot send a gift to yourself' }, 400);
+  }
+
+  // 1. Get sender, recipient, and gift pricing
+  const me = await getUserById(db, fromId);
+  const target = await getUserById(db, toId);
+  const gift = GIFTS[giftId];
+
+  if (!me || !target) {
+    return c.json({ success: false, message: 'User not found' }, 404);
+  }
+
+  if (me.is_banned || target.is_banned) {
+    return c.json({ success: false, message: 'Account is suspended' }, 403);
+  }
+
+  if (!gift) {
+    return c.json({ success: false, message: 'Selected gift does not exist' }, 400);
+  }
+
+  // 2. Perform credit deduction using Credit Ledger
+  const referenceId = `gift_send:${fromId}:${toId}:${giftId}:${Date.now()}`;
+  const ledgerResult = await addCreditTransaction(
+    db,
+    fromId,
+    -gift.price,
+    'gift',
+    'gift_send',
+    referenceId
+  );
+
+  if (!ledgerResult.success) {
+    return c.json({ success: false, message: ledgerResult.message || 'Insufficient balance' }, 402);
+  }
+
+  // 3. Record received gift
+  await db
+    .prepare('INSERT INTO user_gifts (from_id, to_id, gift_id) VALUES (?, ?, ?)')
+    .bind(fromId, toId, giftId)
+    .run();
+
+  // 4. Send Telegram Bot Notification to the recipient
+  const botToken = c.env.TELEGRAM_BOT_TOKEN;
+  if (botToken && target.telegram_id && botToken !== 'YOUR_TELEGRAM_BOT_TOKEN' && botToken !== 'YOUR_BOT_TOKEN') {
+    const text = `🎁 <b>${me.name}</b> sent you a <b>${gift.name}</b>!\n\nOpen Sevgilim to view your gifts.`;
+    const replyMarkup = {
+      inline_keyboard: [
+        [
+          {
+            text: 'View Gift',
+            url: `https://t.me/${c.env.GOOGLE_WEB_CLIENT_ID || 'SevgilimBot'}?startapp=profile_${fromId}`,
+          },
+        ],
+      ],
+    };
+    c.executionCtx.waitUntil(
+      sendTelegramBotMessage(botToken, target.telegram_id, text, replyMarkup)
+    );
+  }
+
+  return c.json({
+    success: true,
+    message: 'Gift sent successfully',
+    credit: ledgerResult.balanceAfter,
+  });
+});
+
+/** GET /user/gifts — retrieves received gifts of the current user. */
+users.get('/user/gifts', async (c) => {
+  const userId = c.get('userId');
+  const { results } = await c.env.DB
+    .prepare(
+      `SELECT g.id, g.gift_id, g.created_at, u.name as from_name, u.avatar as from_avatar, u.id as from_id
+       FROM user_gifts g
+       JOIN users u ON u.id = g.from_id
+       WHERE g.to_id = ?
+       ORDER BY g.created_at DESC`
+    )
+    .bind(userId)
+    .all();
+
+  const giftsMapped = results.map((row: any) => {
+    const giftDetail = GIFTS[row.gift_id] || { name: 'Gift', price: 0 };
+    return {
+      id: row.id,
+      gift_id: row.gift_id,
+      name: giftDetail.name,
+      created_at: row.created_at,
+      from_user: {
+        id: row.from_id,
+        name: row.from_name,
+        avatar: row.from_avatar,
+      },
+    };
+  });
+
+  return c.json({ success: true, results: giftsMapped });
+});
+
+/** GET /app — app-wide config. */
 users.get('/app', async (c) => {
   return c.json({
     success: true,
@@ -101,7 +229,7 @@ users.get('/app', async (c) => {
   });
 });
 
-/** GET /interests, GET /desireds — static lookup lists for registration/filters. */
+/** GET /interests, GET /desireds — static lookup lists. */
 users.get('/interests', async (c) => {
   const { results } = await c.env.DB.prepare('SELECT id, name FROM interests').all();
   return c.json({ success: true, results });

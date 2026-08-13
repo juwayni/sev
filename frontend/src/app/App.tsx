@@ -236,15 +236,13 @@ export default function App() {
         </div>
       }
     >
-      <Router>
-        <AppLayout>
-          <Route path="/" component={MainTabs} />
-          <Route path="/register" component={Register} />
-          <Route path="/premium" component={Premium} />
-          <Route path="/credits" component={Credits} />
-          <Route path="/settings" component={Settings} />
-          <Route path="/safety" component={Safety} />
-        </AppLayout>
+      <Router root={AppLayout}>
+        <Route path="/" component={MainTabs} />
+        <Route path="/register" component={Register} />
+        <Route path="/premium" component={Premium} />
+        <Route path="/credits" component={Credits} />
+        <Route path="/settings" component={Settings} />
+        <Route path="/safety" component={Safety} />
       </Router>
     </Show>
   );

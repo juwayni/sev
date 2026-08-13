@@ -1,4 +1,5 @@
 import type { Bindings } from '../types';
+import { addCreditTransaction } from '../db';
 
 export interface InvoiceOptions {
   userId: number;
@@ -58,6 +59,7 @@ export async function createStarsInvoiceLink(env: Bindings, opts: InvoiceOptions
 
 /**
  * Processes a successful Telegram payment on our webhook/backend.
+ * Grant credits via Ledger transaction & subscription row atomically and idempotently.
  */
 export async function handleSuccessfulStarsPayment(
   db: D1Database,
@@ -68,7 +70,18 @@ export async function handleSuccessfulStarsPayment(
   paymentId: string
 ): Promise<boolean> {
   try {
-    // 1. Insert payment record
+    // 1. Idempotency Check: Check if paymentId already processed in payments or ledger
+    const existingPayment = await db
+      .prepare('SELECT id FROM payments WHERE id = ?')
+      .bind(paymentId)
+      .first();
+
+    if (existingPayment) {
+      console.log(`Payment with ID ${paymentId} already processed. Skipping.`);
+      return true;
+    }
+
+    // 2. Insert payments log
     await db
       .prepare(
         `INSERT INTO payments (id, user_id, type, amount, status, payload)
@@ -77,28 +90,48 @@ export async function handleSuccessfulStarsPayment(
       .bind(paymentId, userId, type, stars, `${type}:${planOrPack}`)
       .run();
 
-    // 2. Grant benefit
+    // 3. Grant Benefits with ledger tracking
     if (type === 'premium') {
       let months = 1;
       if (planOrPack === '3m') months = 3;
       else if (planOrPack === '6m') months = 6;
 
-      await db
-        .prepare(
-          `UPDATE users SET
-             is_premium = 1,
-             premium_end = datetime('now', ?),
-             credit = credit + 100 -- bonus credits
-           WHERE id = ?`
-        )
-        .bind(`+${months} months`, userId)
-        .run();
+      const startedAt = new Date().toISOString();
+      const expiresAt = new Date();
+      expiresAt.setMonth(expiresAt.getMonth() + months);
+      const expiresAtStr = expiresAt.toISOString().replace('T', ' ').substring(0, 19);
+
+      // Create subscription row and update users table premium status
+      await db.batch([
+        db.prepare(
+          `INSERT INTO subscriptions (user_id, product_id, payment_id, started_at, expires_at, status)
+           VALUES (?, ?, ?, datetime('now'), ?, 'active')`
+        ).bind(userId, `premium_${planOrPack}`, paymentId, expiresAtStr),
+        db.prepare(
+          `UPDATE users SET is_premium = 1, premium_end = ? WHERE id = ?`
+        ).bind(expiresAtStr, userId)
+      ]);
+
+      // Add 100 free bonus credits using immutable ledger transaction
+      await addCreditTransaction(
+        db,
+        userId,
+        100,
+        'premium',
+        'stars_payment',
+        `bonus_${paymentId}`
+      );
     } else {
+      // Credits purchase
       const addedCredits = parseInt(planOrPack, 10) || 100;
-      await db
-        .prepare('UPDATE users SET credit = credit + ? WHERE id = ?')
-        .bind(addedCredits, userId)
-        .run();
+      await addCreditTransaction(
+        db,
+        userId,
+        addedCredits,
+        'purchase',
+        'stars_payment',
+        paymentId
+      );
     }
 
     return true;

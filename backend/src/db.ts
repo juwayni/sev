@@ -38,6 +38,9 @@ export type UserRow = {
  * Shapes a DB user row into what the frontend expects.
  */
 export function userToJson(u: UserRow, opts: { includeToken?: string } = {}) {
+  // Check if premium subscription is expired
+  const isPremiumActive = u.is_premium === 1 && (!u.premium_end || new Date(u.premium_end.replace(' ', 'T') + 'Z') > new Date());
+
   return {
     id: u.id,
     telegram_id: u.telegram_id,
@@ -63,7 +66,7 @@ export function userToJson(u: UserRow, opts: { includeToken?: string } = {}) {
     interests: JSON.parse(u.interests || '[]'),
     images: JSON.parse(u.images || '[]'),
     usergroup: u.usergroup,
-    isPremium: !!u.is_premium,
+    isPremium: isPremiumActive,
     isbot: !!u.is_bot,
     verified: u.verified,
     instagram: u.instagram,
@@ -74,7 +77,16 @@ export function userToJson(u: UserRow, opts: { includeToken?: string } = {}) {
 
 export async function getUserById(db: D1Database, id: number): Promise<UserRow | null> {
   const row = await db.prepare('SELECT * FROM users WHERE id = ?').bind(id).first<UserRow>();
-  return row ?? null;
+  if (!row) return null;
+
+  // Self-healing check for expired premium subscriptions
+  if (row.is_premium === 1 && row.premium_end && new Date(row.premium_end.replace(' ', 'T') + 'Z') < new Date()) {
+    console.log(`User ${id} premium subscription expired. Self-healing DB update.`);
+    await db.prepare('UPDATE users SET is_premium = 0 WHERE id = ?').bind(id).run();
+    row.is_premium = 0;
+  }
+
+  return row;
 }
 
 export async function touchLastSeen(db: D1Database, userId: number, online: boolean) {
@@ -82,4 +94,67 @@ export async function touchLastSeen(db: D1Database, userId: number, online: bool
     .prepare("UPDATE users SET last_seen_at = datetime('now'), is_online = ? WHERE id = ?")
     .bind(online ? 1 : 0, userId)
     .run();
+}
+
+/**
+ * Atomic and idempotent Credit Ledger transaction helper.
+ * Prevents double-spending/duplicate actions using unique constraint on reference_id.
+ */
+export async function addCreditTransaction(
+  db: D1Database,
+  userId: number,
+  amount: number,
+  type: 'purchase' | 'gift' | 'promotion' | 'refund' | 'premium' | 'adjustment',
+  referenceType: 'stars_payment' | 'gift_send' | 'story_post' | 'sign_up' | 'admin',
+  referenceId: string
+): Promise<{ success: boolean; balanceAfter: number; message?: string }> {
+  try {
+    // 1. Check if reference_id already exists to ensure idempotency
+    const existing = await db
+      .prepare('SELECT balance_after FROM credit_transactions WHERE reference_id = ?')
+      .bind(referenceId)
+      .first<{ balance_after: number }>();
+
+    if (existing) {
+      console.log(`Credit transaction with referenceId ${referenceId} already applied. Returning cached balance.`);
+      return { success: true, balanceAfter: existing.balance_after, message: 'Transaction already processed' };
+    }
+
+    // 2. Fetch current balance
+    const user = await db.prepare('SELECT credit FROM users WHERE id = ?').bind(userId).first<{ credit: number }>();
+    if (!user) {
+      return { success: false, balanceAfter: 0, message: 'User not found' };
+    }
+
+    const currentBalance = user.credit;
+    const balanceAfter = currentBalance + amount;
+
+    if (balanceAfter < 0) {
+      return { success: false, balanceAfter: currentBalance, message: 'Insufficient balance' };
+    }
+
+    // 3. Insert ledger entry and update user balance atomically
+    await db.batch([
+      db.prepare('UPDATE users SET credit = ? WHERE id = ?').bind(balanceAfter, userId),
+      db.prepare(
+        `INSERT INTO credit_transactions (user_id, amount, type, reference_type, reference_id, balance_after)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).bind(userId, amount, type, referenceType, referenceId, balanceAfter)
+    ]);
+
+    return { success: true, balanceAfter };
+  } catch (e: any) {
+    console.error('Error adding credit transaction ledger entry:', e);
+    // Double safety check for unique constraints
+    if (e.message?.includes('UNIQUE constraint failed')) {
+      const existing = await db
+        .prepare('SELECT balance_after FROM credit_transactions WHERE reference_id = ?')
+        .bind(referenceId)
+        .first<{ balance_after: number }>();
+      if (existing) {
+        return { success: true, balanceAfter: existing.balance_after, message: 'Transaction already processed' };
+      }
+    }
+    return { success: false, balanceAfter: 0, message: 'Ledger transaction failed' };
+  }
 }
