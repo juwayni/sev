@@ -1,17 +1,15 @@
 export type Bindings = {
   DB: D1Database;
   MEDIA_BUCKET: R2Bucket;
-  CHAT_HUB: DurableObjectNamespace;
+  CHAT_HUB?: DurableObjectNamespace;
   JWT_SECRET: string;
-  GOOGLE_WEB_CLIENT_ID: string;
+  TELEGRAM_BOT_TOKEN: string; // The token for Telegram Bot API verification & native notifications
   PUBLIC_MEDIA_BASE_URL: string;
-  // Firebase service account, for sending push notifications via FCM's v1
-  // HTTP API (see backend/README.md "Push notifications"). Optional — if
-  // unset, push sending is silently skipped (in-app/socket delivery still
-  // works fine without it).
-  FCM_PROJECT_ID: string;
-  FCM_CLIENT_EMAIL: string;
-  FCM_PRIVATE_KEY: string;
+  // Firebase or obsolete fields made optional
+  GOOGLE_WEB_CLIENT_ID?: string;
+  FCM_PROJECT_ID?: string;
+  FCM_CLIENT_EMAIL?: string;
+  FCM_PRIVATE_KEY?: string;
 };
 
 export type Variables = {
@@ -23,9 +21,7 @@ export type AppEnv = {
   Variables: Variables;
 };
 
-// Credit costs — mirrors UtilProvider's defaults in the Flutter app
-// (GET /app returns these so the client can override them without a
-// redeploy). Keep both in sync if you change pricing.
+// Credit costs for paid features
 export const COSTS = {
   message: 2,
   image_show: 25,
@@ -36,13 +32,12 @@ export const COSTS = {
   story: 20,
 };
 
-// Gift catalog — MUST mirror lib/utils/gifts.dart exactly. The backend is
-// the source of truth for price (never trust a client-supplied price).
+// Gift catalog — price is server-side source of truth
 export const GIFTS: Record<string, { name: string; price: number }> = {
-  'gift-1': { name: 'Öpücük', price: 40 },
-  'gift-2': { name: 'Gül', price: 100 },
-  'gift-3': { name: 'Kalp', price: 200 },
-  'gift-4': { name: 'Şarap', price: 500 },
-  'gift-5': { name: 'Ruj', price: 1000 },
-  'gift-6': { name: 'Pırlanta', price: 2000 },
+  'gift-1': { name: 'Kiss', price: 40 },
+  'gift-2': { name: 'Rose', price: 100 },
+  'gift-3': { name: 'Heart', price: 200 },
+  'gift-4': { name: 'Wine', price: 500 },
+  'gift-5': { name: 'Lipstick', price: 1000 },
+  'gift-6': { name: 'Diamond', price: 2000 },
 };

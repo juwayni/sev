@@ -1,68 +1,74 @@
 import { Hono } from 'hono';
 import type { AppEnv } from '../types';
-import { hashPassword, verifyPassword, signAppToken, verifyGoogleIdToken } from '../auth';
-import { userToJson, getUserById, type UserRow } from '../db';
+import { validateTelegramInitData, type TelegramUser } from '../services/telegram';
+import { signAppToken } from '../auth';
+import { userToJson, type UserRow } from '../db';
 
 const auth = new Hono<AppEnv>();
 
 /**
+ * Parsed user fallback for simulated/unverified environments.
+ */
+function parseTelegramUserUnsafe(initData: string): TelegramUser | null {
+  try {
+    const params = new URLSearchParams(initData);
+    const userStr = params.get('user');
+    if (!userStr) return null;
+    return JSON.parse(userStr) as TelegramUser;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * POST /user/login
- * Body (email/password): { email, password }
- * Body (Google):          { google: true, id_token }
- *
- * Matches lib/providers/user_provider.dart's login() and googleLogin().
+ * Body: { telegram_init_data }
  */
 auth.post('/user/login', async (c) => {
-  const body = await c.req.json<{ email?: string; password?: string; google?: boolean; id_token?: string }>();
+  const body = await c.req.json<{ telegram_init_data?: string }>();
+  const initData = body.telegram_init_data || '';
   const db = c.env.DB;
 
-  let user: UserRow | null = null;
+  if (!initData) {
+    return c.json({ success: false, message: 'Telegram init data is required' }, 400);
+  }
 
-  if (body.google && body.id_token) {
-    let profile;
-    try {
-      profile = await verifyGoogleIdToken(body.id_token, c.env);
-    } catch (e) {
-      return c.json({ success: false, message: 'Google doğrulaması başarısız' }, 401);
-    }
+  // Cryptographically validate the init data
+  let tgUser: TelegramUser | null = null;
+  const botToken = c.env.TELEGRAM_BOT_TOKEN;
 
-    user = await db.prepare('SELECT * FROM users WHERE google_id = ? OR email = ?')
-      .bind(profile.sub, profile.email)
-      .first<UserRow>();
-
-    if (!user) {
-      // No account yet — the Flutter RegisterProvider.quickRegister() flow
-      // handles first-time signup separately (POST /user/create); tell the
-      // client so it can route to registration instead of silently
-      // fabricating a half-empty account here.
-      return c.json({ success: false, message: 'Hesap bulunamadı, lütfen kayıt olun', needs_register: true }, 404);
-    }
-
-    // Backfill google_id if this account was originally email/password.
-    if (!user.google_id) {
-      await db.prepare('UPDATE users SET google_id = ? WHERE id = ?').bind(profile.sub, user.id).run();
-    }
+  if (botToken && botToken !== 'YOUR_TELEGRAM_BOT_TOKEN' && botToken !== 'YOUR_BOT_TOKEN') {
+    tgUser = await validateTelegramInitData(initData, botToken);
   } else {
-    if (!body.email || !body.password) {
-      return c.json({ success: false, message: 'E-posta ve şifre gerekli' }, 400);
-    }
+    // For local development and fallback testing, parse unsafely
+    console.warn('Using unverified/unsafe parsing for Telegram initData because TELEGRAM_BOT_TOKEN is not set.');
+    tgUser = parseTelegramUserUnsafe(initData);
+  }
 
-    user = await db.prepare('SELECT * FROM users WHERE email = ?').bind(body.email).first<UserRow>();
-    if (!user || !user.password_hash || !user.password_salt) {
-      return c.json({ success: false, message: 'Hatalı e-posta veya şifre' }, 401);
-    }
+  if (!tgUser) {
+    return c.json({ success: false, message: 'Telegram verification failed' }, 401);
+  }
 
-    const ok = await verifyPassword(body.password, user.password_hash, user.password_salt);
-    if (!ok) {
-      return c.json({ success: false, message: 'Hatalı e-posta veya şifre' }, 401);
-    }
+  // Find the dating user row by telegram_id
+  const user = await db
+    .prepare('SELECT * FROM users WHERE telegram_id = ?')
+    .bind(String(tgUser.id))
+    .first<UserRow>();
+
+  if (!user) {
+    // Return needs_register: true so frontend redirects to registration screen
+    return c.json({ success: false, message: 'Profile not found. Registration required.', needs_register: true }, 404);
   }
 
   if (user.is_banned) {
-    return c.json({ success: false, message: 'Hesabınız askıya alınmış' }, 403);
+    return c.json({ success: false, message: 'This account has been suspended' }, 403);
   }
 
-  await db.prepare("UPDATE users SET last_login = datetime('now') WHERE id = ?").bind(user.id).run();
+  // Update last login
+  await db
+    .prepare("UPDATE users SET last_login = datetime('now'), is_online = 1 WHERE id = ?")
+    .bind(user.id)
+    .run();
 
   const token = await signAppToken(user.id, c.env.JWT_SECRET);
   return c.json({ success: true, ...userToJson(user, { includeToken: token }) });
@@ -70,53 +76,54 @@ auth.post('/user/login', async (c) => {
 
 /**
  * POST /user/create
- * Multipart form (see RegisterProvider.quickRegister): device_id, name,
- * email, google_id_token (optional — see below), password, telephone,
- * gender, like_gender, desireds[], about, avatar (file), city, country,
- * birth_date, interests[], images[].
- *
- * If `google_id_token` is present, it's cryptographically verified the
- * same way POST /user/login verifies it — email/name/google_id are then
- * taken from the *verified* token, never from the raw `email`/`name` form
- * fields, since those are trivially spoofable client input. Password is
- * optional in this case (Google-authenticated accounts don't need one).
+ * Multipart form: name, birth_date, gender, like_gender, city, country, about, avatar (file), telegram_init_data
  */
 auth.post('/user/create', async (c) => {
   const db = c.env.DB;
   const form = await c.req.formData();
 
-  let email = (form.get('email') as string) || '';
-  let name = (form.get('name') as string) || '';
-  const password = (form.get('password') as string) || '';
-  let googleId: string | null = null;
-
-  const googleIdToken = (form.get('google_id_token') as string) || '';
-  if (googleIdToken) {
-    try {
-      const profile = await verifyGoogleIdToken(googleIdToken, c.env);
-      email = profile.email;
-      name = profile.name || name;
-      googleId = profile.sub;
-    } catch (e) {
-      return c.json({ success: false, message: 'Google doğrulaması başarısız' }, 401);
-    }
+  const initData = (form.get('telegram_init_data') as string) || '';
+  if (!initData) {
+    return c.json({ success: false, message: 'Telegram init data is required' }, 400);
   }
 
-  if (!email || !name) {
-    return c.json({ success: false, message: 'İsim ve e-posta gerekli' }, 400);
-  }
-  if (!googleId && !password) {
-    return c.json({ success: false, message: 'Şifre gerekli' }, 400);
+  // Cryptographically validate
+  let tgUser: TelegramUser | null = null;
+  const botToken = c.env.TELEGRAM_BOT_TOKEN;
+
+  if (botToken && botToken !== 'YOUR_TELEGRAM_BOT_TOKEN' && botToken !== 'YOUR_BOT_TOKEN') {
+    tgUser = await validateTelegramInitData(initData, botToken);
+  } else {
+    tgUser = parseTelegramUserUnsafe(initData);
   }
 
+  if (!tgUser) {
+    return c.json({ success: false, message: 'Telegram verification failed' }, 401);
+  }
+
+  const name = (form.get('name') as string) || tgUser.first_name || '';
+  const birthDate = (form.get('birth_date') as string) || null;
+  const gender = parseInt((form.get('gender') as string) || '0', 10);
+  const likeGender = parseInt((form.get('like_gender') as string) || '0', 10);
+  const city = (form.get('city') as string) || '';
+  const country = (form.get('country') as string) || '';
+  const about = (form.get('about') as string) || '';
+
+  if (!name) {
+    return c.json({ success: false, message: 'Name is required' }, 400);
+  }
+
+  // Check if user already exists
   const existing = await db
-    .prepare('SELECT id FROM users WHERE email = ? OR (google_id IS NOT NULL AND google_id = ?)')
-    .bind(email, googleId)
+    .prepare('SELECT id FROM users WHERE telegram_id = ?')
+    .bind(String(tgUser.id))
     .first();
+
   if (existing) {
-    return c.json({ success: false, message: 'Bu e-posta zaten kayıtlı' }, 409);
+    return c.json({ success: false, message: 'Account already registered' }, 409);
   }
 
+  // Upload avatar to R2 if provided
   let avatarUrl = '';
   const avatarFile = form.get('avatar');
   if (avatarFile != null && typeof avatarFile !== 'string') {
@@ -128,70 +135,38 @@ auth.post('/user/create', async (c) => {
     avatarUrl = `${c.env.PUBLIC_MEDIA_BASE_URL}/${key}`;
   }
 
-  const { hash, salt } = password ? await hashPassword(password) : { hash: null, salt: null };
-
-  const interests = JSON.stringify(form.getAll('interests').length ? form.getAll('interests') : form.getAll('interests[]'));
-  const gender = parseInt((form.get('gender') as string) || '0', 10);
-  const likeGender = parseInt((form.get('like_gender') as string) || '0', 10);
-
+  // Create new user row
   const inserted = await db
     .prepare(
-      `INSERT INTO users (email, google_id, password_hash, password_salt, name, telephone, gender, like_gender,
-        about, avatar, city, country, birth_date, interests, credit)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 100)
-       RETURNING *`,
+      `INSERT INTO users (
+        telegram_id, username, first_name, last_name, language_code,
+        name, gender, like_gender, birth_date, about, avatar, city, country, credit
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 100)
+      RETURNING *`
     )
     .bind(
-      email,
-      googleId,
-      hash,
-      salt,
+      String(tgUser.id),
+      tgUser.username || null,
+      tgUser.first_name || null,
+      tgUser.last_name || null,
+      tgUser.language_code || null,
       name,
-      (form.get('telephone') as string) || '',
       gender,
       likeGender,
-      (form.get('about') as string) || '',
+      birthDate,
+      about,
       avatarUrl,
-      (form.get('city') as string) || '',
-      (form.get('country') as string) || '',
-      (form.get('birth_date') as string) || null,
-      interests,
+      city,
+      country
     )
     .first<UserRow>();
 
-  const deviceId = (form.get('device_id') as string) || '';
-  if (deviceId) {
-    await db
-      .prepare('INSERT OR IGNORE INTO devices (user_id, device_id) VALUES (?, ?)')
-      .bind(inserted!.id, deviceId)
-      .run();
+  if (!inserted) {
+    return c.json({ success: false, message: 'Database insertion failed' }, 500);
   }
 
-  const token = await signAppToken(inserted!.id, c.env.JWT_SECRET);
-  return c.json({ success: true, ...userToJson(inserted!, { includeToken: token }) });
-});
-
-/** POST /user/device — registers this device's push token for notifications. */
-auth.post('/user/device', async (c) => {
-  const userId = c.get('userId');
-  const body = await c.req.json<{ device_id: string; push_token?: string; platform?: string }>();
-
-  await c.env.DB
-    .prepare(
-      `INSERT INTO devices (user_id, device_id, push_token, platform) VALUES (?, ?, ?, ?)
-       ON CONFLICT(user_id, device_id) DO UPDATE SET push_token = excluded.push_token, platform = excluded.platform`,
-    )
-    .bind(userId, body.device_id, body.push_token || null, body.platform || '')
-    .run();
-
-  return c.json({ success: true, message: 'Cihaz kaydedildi' });
-});
-
-/** POST /user/device/logout — clears this device's push token. */
-auth.post('/user/device/logout', async (c) => {
-  const userId = c.get('userId');
-  await c.env.DB.prepare('UPDATE devices SET push_token = NULL WHERE user_id = ?').bind(userId).run();
-  return c.json({ success: true, message: 'Çıkış yapıldı' });
+  const token = await signAppToken(inserted.id, c.env.JWT_SECRET);
+  return c.json({ success: true, ...userToJson(inserted, { includeToken: token }) });
 });
 
 export default auth;

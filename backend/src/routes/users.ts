@@ -2,14 +2,13 @@ import { Hono } from 'hono';
 import type { AppEnv } from '../types';
 import { COSTS } from '../types';
 import { userToJson, getUserById, type UserRow } from '../db';
-import { haversineKm, latDeltaForRadius, lonDeltaForRadius } from '../geo';
 
 const users = new Hono<AppEnv>();
 
 /** GET /user/my — current user's profile. */
 users.get('/user/my', async (c) => {
   const user = await getUserById(c.env.DB, c.get('userId'));
-  if (!user) return c.json({ success: false, message: 'Kullanıcı bulunamadı' }, 404);
+  if (!user) return c.json({ success: false, message: 'User not found' }, 404);
   return c.json({ success: true, ...userToJson(user) });
 });
 
@@ -63,7 +62,7 @@ users.post('/user/update', async (c) => {
     .bind(...values)
     .first<UserRow>();
 
-  return c.json({ success: true, message: 'Profil güncellendi', ...userToJson(updated!) });
+  return c.json({ success: true, message: 'Profile updated successfully', ...userToJson(updated!) });
 });
 
 /** POST /user/credit — spends credit for a paid feature. Body: { credit }. */
@@ -73,10 +72,10 @@ users.post('/user/credit', async (c) => {
   const cost = Math.max(0, Math.floor(body.credit || 0));
 
   const user = await getUserById(c.env.DB, userId);
-  if (!user) return c.json({ success: false, message: 'Kullanıcı bulunamadı' }, 404);
+  if (!user) return c.json({ success: false, message: 'User not found' }, 404);
 
   if (user.credit < cost) {
-    return c.json({ success: false, message: 'Yetersiz kredi', credit: user.credit }, 402);
+    return c.json({ success: false, message: 'Insufficient credits', credit: user.credit }, 402);
   }
 
   const updated = await c.env.DB
@@ -87,7 +86,7 @@ users.post('/user/credit', async (c) => {
   return c.json({ success: true, credit: updated!.credit });
 });
 
-/** GET /app — app-wide config: credit costs (kept in sync with UtilProvider defaults). */
+/** GET /app — app-wide config: credit costs. */
 users.get('/app', async (c) => {
   return c.json({
     success: true,
@@ -113,101 +112,6 @@ users.get('/desireds', async (c) => {
   return c.json({ success: true, results });
 });
 
-/** GET /randoms — the Home discovery feed, with the same filters DataProvider sends. */
-users.get('/randoms', async (c) => {
-  const userId = c.get('userId');
-  const q = c.req.query();
-  const me = await getUserById(c.env.DB, userId);
-  if (!me) return c.json({ success: false, message: 'Kullanıcı bulunamadı' }, 404);
-
-  const conditions = ['id != ?', 'is_banned = 0'];
-  const params: unknown[] = [userId];
-
-  if (q.gender !== undefined && q.gender !== '') {
-    conditions.push('gender = ?');
-    params.push(parseInt(q.gender, 10));
-  }
-  if (q.city) {
-    conditions.push('city = ?');
-    params.push(q.city);
-  }
-  if (q.age_start && q.age_end) {
-    const ageStart = parseInt(q.age_start, 10);
-    const ageEnd = parseInt(q.age_end, 10);
-
-    // Guard against malformed/non-numeric query params — an invalid value
-    // passed into SQLite's date() modifier (e.g. "date('now','-NaN years')")
-    // throws a runtime error rather than just failing to filter.
-    if (Number.isFinite(ageStart) && Number.isFinite(ageEnd) && ageStart >= 0 && ageEnd >= ageStart) {
-      // birth_date is a date-only value (no time-of-day), so this is exact
-      // to the day — the maximum precision meaningful here, since we never
-      // store a birth *time*. SQLite's date() modifier correctly accounts
-      // for leap years and variable month lengths.
-      conditions.push("birth_date <= date('now', ?)");
-      params.push(`-${ageStart} years`);
-      conditions.push("birth_date >= date('now', ?)");
-      params.push(`-${ageEnd} years`);
-    }
-  }
-
-  // Exclude users already liked/passed by me, and users who already
-  // liked/passed me is fine to still show (mutual discovery), so we only
-  // filter on *my* outgoing likes/passes.
-  conditions.push('id NOT IN (SELECT to_id FROM likes WHERE from_id = ?)');
-  params.push(userId);
-
-  const sql = `SELECT * FROM users WHERE ${conditions.join(' AND ')} ORDER BY RANDOM() LIMIT 30`;
-  const { results } = await c.env.DB.prepare(sql).bind(...params).all<UserRow>();
-
-  return c.json({ success: true, results: results.map((u) => userToJson(u)) });
-});
-
-/** GET /nearbys — same feed, ordered by true great-circle distance if lat/long are set. */
-users.get('/nearbys', async (c) => {
-  const userId = c.get('userId');
-  const me = await getUserById(c.env.DB, userId);
-  if (!me) return c.json({ success: false, message: 'Kullanıcı bulunamadı' }, 404);
-
-  if (me.lat == null || me.long == null) {
-    return c.json({ success: true, results: [] });
-  }
-
-  // Search out to 100km — wide enough to reliably find candidates outside
-  // dense cities, small enough to keep the bounding box cheap. Widen this
-  // (or add pagination / a "search wider" retry) if you expect a sparse
-  // user base.
-  const RADIUS_KM = 100;
-  const latDelta = latDeltaForRadius(RADIUS_KM);
-  const lonDelta = lonDeltaForRadius(RADIUS_KM, me.lat);
-
-  // A lat/long bounding box is a cheap, index-friendly SQL pre-filter —
-  // SQLite has no trig functions to compute exact distance directly, so we
-  // narrow the candidate set here, then rank by *true* haversine distance
-  // in application code below (accurate at any scale/latitude, unlike a
-  // flat squared-distance approximation which distorts near the poles and
-  // across large longitude spans).
-  const { results } = await c.env.DB
-    .prepare(
-      `SELECT * FROM users
-       WHERE id != ? AND is_banned = 0 AND lat IS NOT NULL AND long IS NOT NULL
-         AND lat BETWEEN ? AND ? AND long BETWEEN ? AND ?
-       LIMIT 500`,
-    )
-    .bind(userId, me.lat - latDelta, me.lat + latDelta, me.long - lonDelta, me.long + lonDelta)
-    .all<UserRow>();
-
-  const withDistance = results
-    .map((u) => ({ user: u, distanceKm: haversineKm(me.lat!, me.long!, u.lat!, u.long!) }))
-    .filter((x) => x.distanceKm <= RADIUS_KM)
-    .sort((a, b) => a.distanceKm - b.distanceKm)
-    .slice(0, 30);
-
-  return c.json({
-    success: true,
-    results: withDistance.map((x) => ({ ...userToJson(x.user), distance_km: Math.round(x.distanceKm * 10) / 10 })),
-  });
-});
-
 /** POST /visit/:id — records a profile visit. */
 users.post('/visit/:id', async (c) => {
   const fromId = c.get('userId');
@@ -222,7 +126,7 @@ users.get('/visitors', async (c) => {
   const { results } = await c.env.DB
     .prepare(
       `SELECT u.* FROM visits v JOIN users u ON u.id = v.from_id
-       WHERE v.to_id = ? ORDER BY v.created_at DESC LIMIT 50`,
+       WHERE v.to_id = ? AND u.is_banned = 0 ORDER BY v.created_at DESC LIMIT 50`,
     )
     .bind(userId)
     .all<UserRow>();
@@ -238,11 +142,10 @@ users.post('/report/profile/:id', async (c) => {
     .prepare('INSERT INTO reports (from_id, to_id, reason) VALUES (?, ?, ?)')
     .bind(fromId, toId, body.reason || '')
     .run();
-  return c.json({ success: true, message: 'Rapor alındı' });
+  return c.json({ success: true, message: 'Report received successfully' });
 });
 
 users.post('/report/user/banned', async (c) => {
-  // Reports whether the current user has been banned by moderation.
   const user = await getUserById(c.env.DB, c.get('userId'));
   return c.json({ success: true, banned: !!user?.is_banned });
 });
