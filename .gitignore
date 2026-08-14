@@ -10,3 +10,7 @@ build/
 .dev.vars
 .DS_Store
 *.log
+miniapp/frontend/node_modules/
+miniapp/frontend/dist/
+miniapp/backend/node_modules/
+miniapp/backend/.wrangler/
